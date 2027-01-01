@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  fmt:
+    name: Format Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+      - name: Check Terraform formatting
+        run: terraform fmt -check -recursive -diff .
+
+  validate-and-test:
+    name: Validate, Test & Scan (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        module:
+          - gcp-gke-zero-trust
+          - gcp-ai-gpu-pool
+          - gcp-finops-foundation
+          - aws-eks-zero-trust
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.5"
+          terraform_wrapper: false
+
+      - name: Init (no backend)
+        working-directory: modules/${{ matrix.module }}
+        run: terraform init -backend=false -input=false
+
+      - name: Validate
+        working-directory: modules/${{ matrix.module }}
+        run: terraform validate
+
+      - name: Run native Terraform mock tests
+        working-directory: modules/${{ matrix.module }}
+        run: terraform test
+
+      - uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: latest
+
+      - name: TFLint
+        working-directory: modules/${{ matrix.module }}
+        run: tflint --config ../../.tflint.hcl
+
+      - name: Trivy IaC security scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          scan-type: config
+          scan-ref: modules/${{ matrix.module }}
+          severity: HIGH,CRITICAL
+          exit-code: "1"
+          ignore-unfixed: false

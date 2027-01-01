@@ -1,0 +1,175 @@
+-- FinOps Open Cost & Usage Specification (FOCUS) v1.1 BigQuery View
+-- Managed by Clearspan Engineering terraform-cloud-modules/modules/gcp-finops-foundation
+-- Source table: ${source_detailed_billing_table}
+
+WITH base_billing AS (
+  SELECT
+    billing_account_id,
+    project.id AS project_id,
+    project.name AS project_name,
+    service.id AS service_id,
+    service.description AS service_description,
+    sku.id AS sku_id,
+    sku.description AS sku_description,
+    usage_start_time,
+    usage_end_time,
+    invoice.month AS invoice_month,
+    cost_type,
+    currency,
+    cost,
+    cost_at_list,
+    usage.amount AS usage_amount,
+    usage.unit AS usage_unit,
+    usage.amount_in_pricing_units AS pricing_amount,
+    usage.pricing_unit AS pricing_unit,
+    price.effective_price AS effective_price,
+    price.tier_start_amount AS tier_start_amount,
+    resource.global_name AS resource_global_name,
+    resource.name AS resource_name,
+    location.region AS region_id,
+    location.location AS location_name,
+    location.zone AS availability_zone,
+    labels,
+    credits,
+    COALESCE((SELECT SUM(c.amount) FROM UNNEST(credits) AS c), 0.0) AS total_credits,
+    COALESCE((
+      SELECT SUM(c.amount)
+      FROM UNNEST(credits) AS c
+      WHERE c.type IN ('COMMITTED_USAGE_DISCOUNT', 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE')
+    ), 0.0) AS cud_credits,
+    COALESCE((
+      SELECT SUM(c.amount)
+      FROM UNNEST(credits) AS c
+      WHERE c.type IN ('SUSTAINED_USAGE_DISCOUNT', 'DISCOUNT', 'PROMOTION', 'RESELLER_MARGIN')
+    ), 0.0) AS non_cud_credits,
+    (
+      SELECT AS STRUCT
+        c.id AS credit_id,
+        c.name AS credit_name,
+        c.type AS credit_type
+      FROM UNNEST(credits) AS c
+      WHERE c.type IN ('COMMITTED_USAGE_DISCOUNT', 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE')
+      LIMIT 1
+    ) AS primary_cud
+  FROM `${source_detailed_billing_table}`
+)
+SELECT
+  -- Account & Provider
+  billing_account_id AS BillingAccountId,
+  billing_account_id AS BillingAccountName,
+  project_id AS SubAccountId,
+  project_name AS SubAccountName,
+  'Google LLC' AS InvoiceIssuerName,
+  'Google Cloud' AS ProviderName,
+  'Google Cloud' AS PublisherName,
+
+  -- Billing & Charge Time Windows (UTC TIMESTAMP)
+  PARSE_TIMESTAMP('%Y%m', invoice_month, 'UTC') AS BillingPeriodStart,
+  TIMESTAMP(DATE_ADD(PARSE_DATE('%Y%m', invoice_month), INTERVAL 1 MONTH), 'UTC') AS BillingPeriodEnd,
+  usage_start_time AS ChargePeriodStart,
+  usage_end_time AS ChargePeriodEnd,
+
+  -- Mandatory FOCUS 1.1 Cost Waterfall
+  currency AS BillingCurrency,
+  CAST(COALESCE(cost_at_list, cost) AS FLOAT64) AS ListCost,
+  CAST(cost AS FLOAT64) AS ContractedCost,
+  CAST(cost + total_credits AS FLOAT64) AS BilledCost,
+  -- Amortized EffectiveCost reflects net post-credit effective spend
+  CAST(
+    CASE
+      WHEN cost_type = 'tax' THEN 0.0
+      ELSE cost + total_credits
+    END AS FLOAT64
+  ) AS EffectiveCost,
+
+  -- Charge & Pricing Taxonomy
+  CASE
+    WHEN cost_type = 'tax' THEN 'Tax'
+    WHEN cost_type = 'adjustment' THEN 'Adjustment'
+    WHEN REGEXP_CONTAINS(LOWER(COALESCE(sku_description, '')), r'commitment\s*-') THEN 'Purchase'
+    ELSE 'Usage'
+  END AS ChargeCategory,
+  CASE
+    WHEN cost_type = 'adjustment' THEN 'Correction'
+    ELSE 'Regular'
+  END AS ChargeClass,
+  sku_description AS ChargeDescription,
+  CASE
+    WHEN REGEXP_CONTAINS(LOWER(COALESCE(sku_description, '')), r'commitment\s*-') THEN 'Recurring'
+    ELSE 'Usage-Based'
+  END AS ChargeFrequency,
+  CASE
+    WHEN primary_cud.credit_id IS NOT NULL THEN 'Committed'
+    WHEN REGEXP_CONTAINS(LOWER(COALESCE(sku_description, '')), r'preemptible|spot') THEN 'Dynamic'
+    ELSE 'Standard'
+  END AS PricingCategory,
+  CAST(COALESCE(pricing_amount, usage_amount, 0.0) AS FLOAT64) AS PricingQuantity,
+  COALESCE(pricing_unit, usage_unit, '') AS PricingUnit,
+  CAST(COALESCE(usage_amount, 0.0) AS FLOAT64) AS ConsumedQuantity,
+  COALESCE(usage_unit, '') AS ConsumedUnit,
+  CAST(
+    SAFE_DIVIDE(COALESCE(cost_at_list, cost), NULLIF(COALESCE(pricing_amount, usage_amount), 0))
+    AS FLOAT64
+  ) AS ListUnitPrice,
+  CAST(
+    COALESCE(effective_price, SAFE_DIVIDE(cost, NULLIF(COALESCE(pricing_amount, usage_amount), 0)))
+    AS FLOAT64
+  ) AS ContractedUnitPrice,
+
+  -- Commitment Discounts (CUDs)
+  primary_cud.credit_id AS CommitmentDiscountId,
+  primary_cud.credit_name AS CommitmentDiscountName,
+  CASE
+    WHEN primary_cud.credit_type = 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE' THEN 'Spend-Based CUD'
+    WHEN primary_cud.credit_type = 'COMMITTED_USAGE_DISCOUNT' THEN 'Resource-Based CUD'
+    ELSE CAST(NULL AS STRING)
+  END AS CommitmentDiscountType,
+  CASE
+    WHEN primary_cud.credit_type = 'COMMITTED_USAGE_DISCOUNT_DOLLAR_BASE' THEN 'Spend'
+    WHEN primary_cud.credit_type = 'COMMITTED_USAGE_DISCOUNT' THEN 'Usage'
+    ELSE CAST(NULL AS STRING)
+  END AS CommitmentDiscountCategory,
+  CASE
+    WHEN primary_cud.credit_id IS NOT NULL THEN 'Used'
+    WHEN REGEXP_CONTAINS(LOWER(COALESCE(sku_description, '')), r'commitment\s*-') THEN 'Unused'
+    ELSE CAST(NULL AS STRING)
+  END AS CommitmentDiscountStatus,
+
+  -- FOCUS 1.1 Capacity Reservations
+  CASE
+    WHEN REGEXP_CONTAINS(LOWER(COALESCE(sku_description, '')), r'reservation') THEN resource_global_name
+    ELSE CAST(NULL AS STRING)
+  END AS CapacityReservationId,
+  CASE
+    WHEN REGEXP_CONTAINS(LOWER(COALESCE(sku_description, '')), r'unused\s+reservation') THEN 'Unused'
+    WHEN REGEXP_CONTAINS(LOWER(COALESCE(sku_description, '')), r'reservation') THEN 'Used'
+    ELSE CAST(NULL AS STRING)
+  END AS CapacityReservationStatus,
+
+  -- Official FOCUS 1.1 Service & Resource Dimensions
+  service_description AS ServiceName,
+  CASE
+    WHEN service_description IN ('Compute Engine', 'Kubernetes Engine', 'Cloud Run', 'App Engine', 'Cloud Functions') THEN 'Compute'
+    WHEN service_description IN ('Cloud Storage', 'Filestore', 'Persistent Disk') THEN 'Storage'
+    WHEN service_description IN ('Cloud SQL', 'Cloud Spanner', 'Cloud Bigtable', 'Firestore', 'AlloyDB for PostgreSQL', 'Memorystore for Redis') THEN 'Databases'
+    WHEN service_description IN ('BigQuery', 'Dataflow', 'Dataproc', 'Pub/Sub', 'Cloud Composer') THEN 'Analytics'
+    WHEN service_description IN ('Vertex AI', 'Cloud TPU', 'AI Platform', 'Document AI', 'Cloud Vision API') THEN 'AI and Machine Learning'
+    WHEN service_description IN ('Networking', 'Cloud DNS', 'Cloud Load Balancing', 'Cloud NAT', 'Cloud CDN', 'Cloud Armor', 'Cloud VPN', 'Cloud Interconnect') THEN 'Networking'
+    WHEN service_description IN ('Cloud Logging', 'Cloud Monitoring', 'Cloud Trace', 'Error Reporting') THEN 'Management and Governance'
+    WHEN service_description IN ('Cloud KMS', 'Secret Manager', 'Security Command Center', 'Binary Authorization', 'Certificate Authority Service') THEN 'Security'
+    WHEN service_description IN ('Artifact Registry', 'Cloud Build', 'Cloud Deploy', 'Container Registry') THEN 'Developer Tools'
+    ELSE 'Other'
+  END AS ServiceCategory,
+  COALESCE(resource_global_name, resource_name) AS ResourceId,
+  resource_name AS ResourceName,
+  sku_id AS SkuId,
+  CONCAT(sku_id, ':', CAST(COALESCE(tier_start_amount, 0) AS STRING)) AS SkuPriceId,
+
+  -- Location
+  COALESCE(region_id, location_name) AS RegionId,
+  COALESCE(location_name, region_id) AS RegionName,
+  availability_zone AS AvailabilityZone,
+
+  -- Resource Labels serialized as JSON for FOCUS 1.1 Tags
+  TO_JSON_STRING(labels) AS Tags
+FROM base_billing
